@@ -335,3 +335,82 @@ export function getKeywordCompletionSource(languageId: string) {
   if (!lang.keywords.length) return null;
   return completeFromList(makeCompletions(lang.keywords));
 }
+
+// ---------------------------------------------------------------------------
+// Auto language detection (v1.0.1)
+// ---------------------------------------------------------------------------
+
+export const AUTO_LANGUAGE_ID = 'auto';
+
+function byId(id: string): LanguageDefinition | null {
+  return LANGUAGES.find((l) => l.id === id) || null;
+}
+
+/** Guess the language from the code itself. Returns null when nothing matches. */
+export function detectLanguageByContent(content: string): LanguageDefinition | null {
+  const text = content.slice(0, 6000);
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  const first = trimmed.split('\n', 1)[0];
+  if (first.startsWith('#!')) {
+    if (/python/.test(first)) return byId('python');
+    if (/node|deno|bun/.test(first)) return byId('javascript');
+    if (/ruby/.test(first)) return byId('ruby');
+    if (/php/.test(first)) return byId('php');
+    return byId('shell');
+  }
+  if (/^<!doctype html|^<html[\s>]/i.test(trimmed)) return byId('html');
+  if (/^<\?php/.test(trimmed)) return byId('php');
+  if (/^<\?xml/.test(trimmed)) return byId('xml');
+
+  if (/^[\[{]/.test(trimmed)) {
+    try {
+      JSON.parse(content);
+      return byId('json');
+    } catch {
+      /* not strict JSON, keep going */
+    }
+  }
+
+  if (/^FROM\s+\S+/m.test(trimmed) && /^(RUN|CMD|COPY|WORKDIR|ENTRYPOINT)\s/m.test(trimmed)) return byId('dockerfile');
+  if (/^package\s+\w+/m.test(trimmed) && /\bfunc\s+\w+\(/.test(trimmed)) return byId('go');
+  if (/\bfn\s+\w+\s*\(/.test(trimmed) && /\b(let\s+mut|println!|impl\s)/.test(trimmed)) return byId('rust');
+  if (/\bpublic\s+(static\s+)?class\s+\w+/.test(trimmed) && /System\.out\.print|public\s+static\s+void\s+main/.test(trimmed)) return byId('java');
+  if (/\bfun\s+\w+\s*\(/.test(trimmed) && /\b(val|var)\s+\w+/.test(trimmed)) return byId('kotlin');
+  if (/#include\s*[<"]/.test(trimmed)) return byId('cpp');
+  if (/^\s*using\s+System/m.test(trimmed) || /\bnamespace\s+\w+/.test(trimmed) && /\bclass\s+\w+/.test(trimmed)) return byId('csharp');
+  if (/^\s*(SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE|ALTER\s+TABLE)\b/im.test(trimmed)) return byId('sql');
+
+  const hasTsTypes = /(:\s*(string|number|boolean|any|void)\b|\binterface\s+\w+|\btype\s+\w+\s*=|<\w+>\()/.test(trimmed);
+  const hasJsx = /<[A-Z][\w.]*[\s/>]|<\/\w+>|<>\s*/.test(trimmed) && /(return\s*\(|=>\s*\(|className=)/.test(trimmed);
+  const looksJs = /\b(const|let|var|function|import|export|console\.log|=>)\b/.test(trimmed);
+  if (looksJs && hasJsx) return byId(hasTsTypes ? 'tsx' : 'jsx');
+  if (looksJs && hasTsTypes) return byId('typescript');
+
+  const pyScore =
+    (/^\s*def\s+\w+\(.*\):/m.test(trimmed) ? 2 : 0) +
+    (/^\s*(import\s+\w+|from\s+[\w.]+\s+import)/m.test(trimmed) && !/[;{]\s*$/m.test(trimmed) ? 1 : 0) +
+    (/^\s*class\s+\w+(\(.*\))?:/m.test(trimmed) ? 2 : 0) +
+    (/\bprint\(/.test(trimmed) && !/[;{]\s*$/m.test(trimmed) ? 1 : 0) +
+    (/^\s*(elif|if __name__)/m.test(trimmed) ? 2 : 0);
+  if (pyScore >= 2) return byId('python');
+
+  if (looksJs) return byId('javascript');
+
+  if (/^[.#]?[\w\-\s,>:.#\[\]="']+\{[^}]*:[^}]*;[^}]*\}/m.test(trimmed) || /^@(media|keyframes|import)/m.test(trimmed)) return byId('css');
+  if (/^#{1,6}\s+\S/m.test(trimmed) || /^\s*[-*]\s+\S/m.test(trimmed) && /\*\*|\[.+\]\(.+\)/.test(trimmed)) return byId('markdown');
+  if (/^\[[\w.\-]+\]\s*$/m.test(trimmed) && /^\w[\w\-]*\s*=\s*\S/m.test(trimmed)) return byId('toml');
+  if (/^\s*[\w\-]+:\s*(\S.*)?$/m.test(trimmed) && !/[;{}()]/.test(trimmed.split('\n').slice(0, 5).join('\n'))) return byId('yaml');
+  if (/^(set -e|echo |export \w+=|cd |sudo |apt |npm |git )/m.test(trimmed)) return byId('shell');
+
+  return null;
+}
+
+/** Filename first, then fall back to what the code looks like. */
+export function detectLanguage(filename: string, content: string): LanguageDefinition {
+  const plain = LANGUAGES[LANGUAGES.length - 1];
+  const byName = detectLanguageByFilename(filename);
+  if (byName.id !== plain.id) return byName;
+  return detectLanguageByContent(content) || plain;
+}

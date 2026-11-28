@@ -110,3 +110,21 @@ if (fs.existsSync(logoPath)) {
     console.log('Verified Android mipmap launcher icons from assets/logo.png');
   }
 }
+
+// 4. Apply app version (from package.json) to the Android build
+try {
+  const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+  const [maj = 1, min = 0, patch = 0] = String(pkg.version || '1.0.0').split('.').map((n) => parseInt(n, 10) || 0);
+  const versionCode = maj * 10000 + min * 100 + patch;
+  const gradlePath = path.join(androidDir, 'app', 'build.gradle');
+  if (fs.existsSync(gradlePath)) {
+    let gradle = fs.readFileSync(gradlePath, 'utf8');
+    gradle = gradle
+      .replace(/versionCode\s+\d+/, `versionCode ${versionCode}`)
+      .replace(/versionName\s+"[^"]*"/, `versionName "${pkg.version}"`);
+    fs.writeFileSync(gradlePath, gradle, 'utf8');
+    console.log(`Set Android versionName ${pkg.version} (versionCode ${versionCode})`);
+  }
+} catch (err) {
+  console.warn('Could not set Android version:', err);
+}

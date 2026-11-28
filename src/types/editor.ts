@@ -20,6 +20,8 @@ export interface EditorTab {
   content: string;
   savedContent: string;
   languageId: string;
+  /** When true, the language follows the file name / code content automatically. */
+  autoLanguage?: boolean;
   isDirty: boolean;
   source: 'memory' | 'workspace' | 'device' | 'zip';
   nativeUri?: string;

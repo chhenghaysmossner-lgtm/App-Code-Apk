@@ -29,6 +29,7 @@ interface LeftSidePanelProps {
   activeProjectId: string;
   onSelectProject: (projectId: string) => void;
   onNewProject: () => void;
+  onDeleteProject: (projectId: string) => void;
   onImportZip: () => void;
   openTabs: EditorTab[];
   activeTabId: string | null;
@@ -49,6 +50,7 @@ export function LeftSidePanel({
   activeProjectId,
   onSelectProject,
   onNewProject,
+  onDeleteProject,
   onImportZip,
   openTabs,
   activeTabId,
@@ -318,6 +320,16 @@ export function LeftSidePanel({
               </select>
               <ChevronDown className="w-4 h-4 text-slate-400 pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />
             </div>
+
+            <button
+              type="button"
+              onClick={() => activeProject && onDeleteProject(activeProject.id)}
+              title="Delete this project"
+              aria-label="Delete project"
+              className="h-10 w-10 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 flex items-center justify-center shrink-0"
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
 
             <button
               type="button"

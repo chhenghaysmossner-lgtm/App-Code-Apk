@@ -17,6 +17,7 @@ import {
   Menu,
   Moon,
   MoreVertical,
+  Play,
   Redo2,
   Save,
   SaveAll,
@@ -39,6 +40,7 @@ import {
 } from './types/editor';
 import {
   checkAndroidStoragePermission,
+  createStarterProject,
   loadActiveProjectId,
   loadProjects,
   loadRecentFiles,
@@ -56,9 +58,11 @@ import {
 import { compressNodesToZip, extractZipToWorkspace } from './services/zipService';
 import {
   LANGUAGES,
+  detectLanguage,
   detectLanguageByFilename,
   getLanguageById,
 } from './utils/languages';
+import { RunPayload, buildRunPayload, describeUnsupported, isRunnableLanguage } from './utils/runner';
 import {
   addNodeToFolder,
   deleteNodeFromTree,
@@ -78,6 +82,7 @@ import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { SettingsModal } from './components/SettingsModal';
 import { HelpModal } from './components/HelpModal';
 import { PromptModal } from './components/PromptModal';
+import { RunPreviewSheet } from './components/RunPreviewSheet';
 
 type PromptState =
   | { kind: 'new-file'; parentPath: string | null }
@@ -110,6 +115,8 @@ export default function App() {
   const [isMoreMenuOpen, setIsMoreMenuOpen] = useState(false);
   const [isLangMenuOpen, setIsLangMenuOpen] = useState(false);
   const [promptState, setPromptState] = useState<PromptState>(null);
+  const [runPayload, setRunPayload] = useState<RunPayload | null>(null);
+  const [runId, setRunId] = useState(0);
 
   const [cursorPos, setCursorPos] = useState({ line: 1, col: 1 });
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -119,6 +126,7 @@ export default function App() {
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const zipInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const runPayloadOpenRef = useRef(false);
   const autoSaveTimerRef = useRef<number | null>(null);
 
   const activeProject = useMemo(
@@ -136,6 +144,23 @@ export default function App() {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToastMessage(null), 2600);
   }, []);
+
+  useEffect(() => {
+    runPayloadOpenRef.current = runPayload !== null;
+  }, [runPayload]);
+
+  // Auto language: follow file name, then the code itself (v1.0.1)
+  useEffect(() => {
+    const t = activeTab;
+    if (!t || !t.autoLanguage) return;
+    const handle = window.setTimeout(() => {
+      const lang = detectLanguage(t.name, t.content);
+      if (lang.id !== t.languageId) {
+        setTabs((prev) => prev.map((x) => (x.id === t.id ? { ...x, languageId: lang.id } : x)));
+      }
+    }, 600);
+    return () => window.clearTimeout(handle);
+  }, [activeTab?.id, activeTab?.content, activeTab?.name, activeTab?.autoLanguage, activeTab?.languageId]);
 
   // Initialize projects from IndexedDB and open first file automatically if none active
   useEffect(() => {
@@ -238,6 +263,7 @@ export default function App() {
       else if (isHelpOpen) setIsHelpOpen(false);
       else if (promptState) setPromptState(null);
       else if (isFindOpen) setIsFindOpen(false);
+      else if (runPayloadOpenRef.current) setRunPayload(null);
       else if (isTerminalOpen) setIsTerminalOpen(false);
       else if (isDrawerOpen && window.innerWidth < 768) setIsDrawerOpen(false);
       else if (showWelcome) setShowWelcome(false);
@@ -965,6 +991,74 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeTab, handleSaveTab, showWelcome]);
 
+  const handleRun = useCallback(() => {
+    if (!activeTab) return;
+    if (!isRunnableLanguage(activeTab.languageId)) {
+      notify(describeUnsupported(activeTab.languageId));
+      return;
+    }
+    const nodes = projects.find((p) => p.id === activeTab.projectId)?.nodes || [];
+    const payload = buildRunPayload(
+      activeTab.languageId,
+      activeTab.name,
+      activeTab.path,
+      activeTab.content,
+      nodes
+    );
+    if (!payload) {
+      notify(describeUnsupported(activeTab.languageId));
+      return;
+    }
+    setRunPayload(payload);
+    setRunId((n) => n + 1);
+  }, [activeTab, notify, projects]);
+
+  const handleDeleteProject = useCallback(
+    (projectId: string) => {
+      const target = projects.find((p) => p.id === projectId);
+      if (!target) return;
+      if (!window.confirm(`លុប Project "${target.name}" ទាំងអស់? (មិនអាចត្រឡប់វិញបានទេ)`)) return;
+
+      let remaining = projects.filter((p) => p.id !== projectId);
+      if (remaining.length === 0) remaining = [createStarterProject()];
+
+      const remainingTabs = tabs.filter((t) => t.projectId !== projectId);
+      setProjects(remaining);
+      setTabs(remainingTabs);
+      setRecentFiles((prev) => prev.filter((r) => r.projectId !== projectId));
+      setRunPayload(null);
+
+      if (activeProjectId === projectId || !remaining.some((p) => p.id === activeProjectId)) {
+        const next = remaining[0];
+        setActiveProjectId(next.id);
+        const nextTab = remainingTabs.find((t) => t.projectId === next.id);
+        if (nextTab) {
+          setActiveTabId(nextTab.id);
+          setShowWelcome(false);
+        } else {
+          const firstFile = flattenFiles(next.nodes)[0];
+          if (firstFile) {
+            openOrFocusTab({
+              projectId: next.id,
+              name: firstFile.name,
+              path: firstFile.path,
+              content: firstFile.content ?? '',
+              languageId: detectLanguageByFilename(firstFile.name).id,
+              source: 'workspace',
+            });
+          } else {
+            setActiveTabId(null);
+            setShowWelcome(true);
+          }
+        }
+      } else if (remainingTabs.length > 0 && !remainingTabs.some((t) => t.id === activeTabId)) {
+        setActiveTabId(remainingTabs[0].id);
+      }
+      notify(`Deleted project ${target.name}`);
+    },
+    [activeProjectId, activeTabId, notify, openOrFocusTab, projects, tabs]
+  );
+
   const commands: CommandItem[] = useMemo(
     () => [
       {
@@ -1019,6 +1113,12 @@ export default function App() {
         run: () => setIsDrawerOpen((v) => !v),
       },
       {
+        id: 'run-file',
+        label: 'Run Current File',
+        category: 'Run',
+        run: handleRun,
+      },
+      {
         id: 'toggle-terminal',
         label: 'Toggle Terminal',
         category: 'View',
@@ -1038,6 +1138,7 @@ export default function App() {
       handleSaveTab,
       handleShareActiveFile,
       toggleTheme,
+      handleRun,
     ]
   );
 
@@ -1378,6 +1479,7 @@ export default function App() {
           activeProjectId={activeProject?.id || ''}
           onSelectProject={handleSelectProject}
           onNewProject={() => setPromptState({ kind: 'new-project' })}
+          onDeleteProject={handleDeleteProject}
           onImportZip={handleOpenZipPicker}
           openTabs={tabs}
           activeTabId={showWelcome ? null : activeTabId}
@@ -1411,13 +1513,23 @@ export default function App() {
                   Ln {cursorPos.line}, Col {cursorPos.col}
                 </span>
                 <span className="hidden sm:inline text-slate-300 dark:text-slate-700">·</span>
+                <button
+                  type="button"
+                  onClick={handleRun}
+                  title="Run ( មើលលទ្ធផល)"
+                  aria-label="Run"
+                  className="min-h-[34px] px-3 inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-2xs"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  <span>Run</span>
+                </button>
                 <div className="relative">
                   <button
                     type="button"
                     onClick={() => setIsLangMenuOpen((v) => !v)}
                     className="text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 px-2 py-1 rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-800 whitespace-nowrap"
                   >
-                    {activeLang?.label || 'Plain Text'}
+                    {activeTab.autoLanguage ? `Auto · ${activeLang?.label || 'Plain Text'}` : activeLang?.label || 'Plain Text'}
                   </button>
                   {isLangMenuOpen && (
                     <>
@@ -1426,6 +1538,28 @@ export default function App() {
                         onClick={() => setIsLangMenuOpen(false)}
                       />
                       <div className="absolute right-0 top-9 z-50 w-52 max-h-64 overflow-y-auto rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 shadow-2xl py-1 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const detected = detectLanguage(activeTab.name, activeTab.content);
+                            setTabs((prev) =>
+                              prev.map((t) =>
+                                t.id === activeTab.id
+                                  ? { ...t, languageId: detected.id, autoLanguage: true }
+                                  : t
+                              )
+                            );
+                            setIsLangMenuOpen(false);
+                          }}
+                          className={`w-full px-3 py-2 text-left flex items-center justify-between hover:bg-slate-100 dark:hover:bg-slate-800 border-b border-slate-100 dark:border-slate-800 ${
+                            activeTab.autoLanguage
+                              ? 'text-blue-600 dark:text-blue-400 font-semibold'
+                              : 'text-slate-700 dark:text-slate-200'
+                          }`}
+                        >
+                          <span>Auto (ស្វ័យប្រវត្តិ)</span>
+                          <span className="font-mono text-[10px] text-slate-400">AUTO</span>
+                        </button>
                         {LANGUAGES.map((lang) => (
                           <button
                             key={lang.id}
@@ -1433,13 +1567,15 @@ export default function App() {
                             onClick={() => {
                               setTabs((prev) =>
                                 prev.map((t) =>
-                                  t.id === activeTab.id ? { ...t, languageId: lang.id } : t
+                                  t.id === activeTab.id
+                                    ? { ...t, languageId: lang.id, autoLanguage: false }
+                                    : t
                                 )
                               );
                               setIsLangMenuOpen(false);
                             }}
                             className={`w-full px-3 py-2 text-left flex items-center justify-between hover:bg-slate-100 dark:hover:bg-slate-800 ${
-                              activeTab.languageId === lang.id
+                              !activeTab.autoLanguage && activeTab.languageId === lang.id
                                 ? 'text-blue-600 dark:text-blue-400 font-semibold'
                                 : 'text-slate-700 dark:text-slate-200'
                             }`}
@@ -1546,6 +1682,13 @@ export default function App() {
               </div>
             </div>
           )}
+
+          <RunPreviewSheet
+            payload={runPayload}
+            runId={runId}
+            onRerun={handleRun}
+            onClose={() => setRunPayload(null)}
+          />
 
           <TerminalSheet
             isOpen={isTerminalOpen}

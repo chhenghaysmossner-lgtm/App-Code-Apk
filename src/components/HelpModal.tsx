@@ -1,5 +1,6 @@
 import { X } from 'lucide-react';
 import { LANGUAGES } from '../utils/languages';
+import { APP_VERSION } from '../version';
 
 interface HelpModalProps {
   isOpen: boolean;
@@ -20,7 +21,7 @@ export function HelpModal({ isOpen, onClose }: HelpModalProps) {
       >
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
           <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-            Help · Yosuke 陽介
+            Help · Yosuke 陽介 <span className="text-xs font-normal text-slate-400">v{APP_VERSION}</span>
           </h2>
           <button
             type="button"
