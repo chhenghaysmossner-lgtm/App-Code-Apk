@@ -12,6 +12,7 @@ import {
   FolderPlus,
   MoreVertical,
   Pencil,
+  Play,
   Plus,
   Search,
   Trash2,
@@ -41,6 +42,7 @@ interface LeftSidePanelProps {
   onDeleteNode: (node: WorkspaceNode) => void;
   onDownloadNode: (node: WorkspaceNode) => void;
   onCompressNodeToZip: (node: WorkspaceNode) => void;
+  onRunFolder: (node: WorkspaceNode) => void;
 }
 
 export function LeftSidePanel({
@@ -62,6 +64,7 @@ export function LeftSidePanel({
   onDeleteNode,
   onDownloadNode,
   onCompressNodeToZip,
+  onRunFolder,
 }: LeftSidePanelProps) {
   const activeProject = useMemo(
     () => projects.find((p) => p.id === activeProjectId) || projects[0] || null,
@@ -191,6 +194,18 @@ export function LeftSidePanel({
               <div className="absolute right-2 top-9 z-50 w-48 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 shadow-xl py-1 text-xs text-slate-700 dark:text-slate-200">
                 {isFolder && (
                   <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuNodeId(null);
+                        onRunFolder(node);
+                      }}
+                      className="w-full min-h-[38px] px-3 flex items-center gap-2.5 hover:bg-slate-100 dark:hover:bg-slate-800 text-left font-medium"
+                    >
+                      <Play className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 fill-current" />
+                      <span>Run folder</span>
+                    </button>
+                    <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
                     <button
                       type="button"
                       onClick={() => {

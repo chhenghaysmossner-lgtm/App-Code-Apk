@@ -1005,20 +1005,27 @@ export default function App() {
   }, [activeTab, handleSaveTab, showWelcome]);
 
   // Workspace tree with unsaved editor text overlaid, so Run always shows what is on screen.
-  const getRunNodes = useCallback((): WorkspaceNode[] => {
-    if (!activeTab) return [];
-    const base = projects.find((p) => p.id === activeTab.projectId)?.nodes || [];
-    const open = new Map<string, string>();
-    for (const t of tabs) {
-      if (t.projectId === activeTab.projectId) open.set(t.path, t.content);
-    }
-    const overlay = (list: WorkspaceNode[]): WorkspaceNode[] =>
-      list.map((n) => {
-        if (n.type === 'folder') return { ...n, children: n.children ? overlay(n.children) : n.children };
-        return open.has(n.path) && !n.isBinary ? { ...n, content: open.get(n.path) ?? n.content } : n;
-      });
-    return overlay(base);
-  }, [activeTab, projects, tabs]);
+  const getRunNodesFor = useCallback(
+    (projectId: string): WorkspaceNode[] => {
+      const base = projects.find((p) => p.id === projectId)?.nodes || [];
+      const open = new Map<string, string>();
+      for (const t of tabs) {
+        if (t.projectId === projectId) open.set(t.path, t.content);
+      }
+      const overlay = (list: WorkspaceNode[]): WorkspaceNode[] =>
+        list.map((n) => {
+          if (n.type === 'folder') return { ...n, children: n.children ? overlay(n.children) : n.children };
+          return open.has(n.path) && !n.isBinary ? { ...n, content: open.get(n.path) ?? n.content } : n;
+        });
+      return overlay(base);
+    },
+    [projects, tabs]
+  );
+
+  const getRunNodes = useCallback(
+    (): WorkspaceNode[] => getRunNodesFor(activeTab?.projectId || activeProjectId),
+    [activeProjectId, activeTab, getRunNodesFor]
+  );
 
   const showRunPayload = useCallback((payload: RunPayload | null, resetHistory: boolean) => {
     if (!payload) return false;
@@ -1068,14 +1075,20 @@ export default function App() {
       return;
     }
     const isWeb = activeTab.languageId === 'html' || activeTab.languageId === 'css';
-    if (!isWeb) {
+    const isScript = ['javascript', 'jsx', 'tsx', 'typescript'].includes(activeTab.languageId);
+    if (!isWeb && !isScript) {
       runCurrentFile();
       return;
     }
     const roots = findRunRoots(getRunNodes());
-    if (roots.length >= 2) {
+    // JS/TS/React file: offer to run the whole folder (all files it imports) or just this file.
+    if (isScript && roots.length === 0) {
+      runCurrentFile();
+      return;
+    }
+    if (roots.length >= 2 || (isScript && roots.length >= 1)) {
       const options: RunOption[] = [];
-      if (activeTab.languageId === 'html') {
+      if (activeTab.languageId === 'html' || isScript) {
         options.push({
           id: 'file',
           label: `ឯកសារនេះ · ${activeTab.name}`,
@@ -1097,6 +1110,29 @@ export default function App() {
       notify('រកមិនឃើញ HTML សម្រាប់ CSS នេះទេ');
     }
   }, [activeTab, getRunNodes, notify, runCurrentFile, runSite]);
+
+  // Explorer "Run folder": run the website / app that lives in that folder.
+  const handleRunFolder = useCallback(
+    (node: WorkspaceNode) => {
+      const prefix = node.path;
+      const roots = findRunRoots(getRunNodesFor(activeProjectId)).filter(
+        (r) => r.folderPath === prefix || r.folderPath.startsWith(`${prefix}/`)
+      );
+      if (roots.length === 0) {
+        notify('Folder នេះគ្មាន index.html ឬ main.jsx / index.js ទេ');
+        return;
+      }
+      setIsDrawerOpen(false);
+      if (roots.length === 1) {
+        runSite(roots[0].entryPath);
+        return;
+      }
+      setRunOptions(
+        roots.map((r) => ({ id: `site:${r.entryPath}`, label: r.label, sub: r.entryPath, kind: 'folder' as const }))
+      );
+    },
+    [activeProjectId, getRunNodesFor, notify, runSite]
+  );
 
   const handlePickRunOption = useCallback(
     (option: RunOption) => {
@@ -1632,6 +1668,7 @@ export default function App() {
           onDeleteNode={handleDeleteNode}
           onDownloadNode={handleDownloadNode}
           onCompressNodeToZip={(node) => handleCompressToZip(node)}
+          onRunFolder={handleRunFolder}
         />
 
         {/* RIGHT PANEL (Code Editor Area) */}

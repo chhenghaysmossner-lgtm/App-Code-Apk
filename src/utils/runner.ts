@@ -1,5 +1,13 @@
 import { WorkspaceNode } from '../types/editor';
 import { findNodeByPath } from './workspaceTree';
+import {
+  ModuleGraphBuilder,
+  SCRIPT_FILE_RE,
+  buildEntryScript,
+  buildRuntimeHead,
+  hasLocalImports,
+  processHtmlModules,
+} from './moduleRunner';
 
 export type RunKind = 'html' | 'javascript' | 'json' | 'markdown' | 'svg' | 'react';
 
@@ -17,9 +25,11 @@ export interface RunRoot {
   label: string;
   folderPath: string;
   entryPath: string;
+  /** html = website (index.html), app = JS/TS/React entry (main.jsx, index.js, ...). */
+  kind: 'html' | 'app';
 }
 
-export const RUNNABLE_LANGUAGE_IDS = ['html', 'css', 'javascript', 'jsx', 'tsx', 'json', 'markdown'];
+export const RUNNABLE_LANGUAGE_IDS = ['html', 'css', 'javascript', 'jsx', 'typescript', 'tsx', 'json', 'markdown'];
 
 export function isRunnableLanguage(languageId: string, filename = ''): boolean {
   if (languageId === 'xml') return /\.svg$/i.test(filename);
@@ -27,7 +37,7 @@ export function isRunnableLanguage(languageId: string, filename = ''): boolean {
 }
 
 export function describeUnsupported(languageId: string): string {
-  return `Run មិនទាន់គាំទ្រ "${languageId}" ទេ។ គាំទ្រ: HTML/Website, CSS, JavaScript, React (JSX/TSX), SVG, JSON, Markdown។`;
+  return `Run មិនទាន់គាំទ្រ "${languageId}" ទេ។ គាំទ្រ: HTML/Website, CSS, JavaScript, TypeScript, React (JSX/TSX), SVG, JSON, Markdown និង Folder ទាំងមូល។`;
 }
 
 const BRIDGE_TOKEN = 'yosuke-run';
@@ -91,12 +101,12 @@ export function isBridgeMessage(data: unknown): data is { token: string; level: 
   );
 }
 
-function dirname(path: string): string {
+export function dirname(path: string): string {
   const i = path.lastIndexOf('/');
   return i === -1 ? '' : path.slice(0, i);
 }
 
-function resolveRelative(baseDir: string, href: string): string | null {
+export function resolveRelative(baseDir: string, href: string): string | null {
   if (!href || /^(https?:|data:|blob:|\/\/|#)/i.test(href)) return null;
   const clean = href.split('#')[0].split('?')[0];
   const parts = (clean.startsWith('/') ? clean.slice(1) : baseDir ? `${baseDir}/${clean}` : clean).split('/');
@@ -121,7 +131,7 @@ function dataUrlFor(baseDir: string, href: string, nodes: WorkspaceNode[]): stri
 }
 
 /** Replace url(...) references to workspace images/fonts with data URLs. */
-function inlineCssUrls(css: string, baseDir: string, nodes: WorkspaceNode[]): string {
+export function inlineCssUrls(css: string, baseDir: string, nodes: WorkspaceNode[]): string {
   return css.replace(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi, (whole, q, href) => {
     const data = dataUrlFor(baseDir, href.trim(), nodes);
     return data ? `url("${data}")` : whole;
@@ -177,37 +187,79 @@ export function resolvePagePath(currentPage: string, href: string, nodes: Worksp
   return null;
 }
 
-/** Every folder that holds a web page (index.html preferred) and can be run as a site. */
+const APP_ENTRY_RE = /^(main|index|app)\.(m?jsx?|tsx?)$/i;
+const APP_ENTRY_ORDER = ['main', 'index', 'app'];
+
+function pickAppEntry(children: WorkspaceNode[]): WorkspaceNode | null {
+  const hits = children.filter((c) => c.type === 'file' && APP_ENTRY_RE.test(c.name));
+  if (hits.length === 0) return null;
+  hits.sort((a, b) => APP_ENTRY_ORDER.indexOf(a.name.split('.')[0].toLowerCase()) - APP_ENTRY_ORDER.indexOf(b.name.split('.')[0].toLowerCase()));
+  return hits[0];
+}
+
+/**
+ * Every folder that can be run as a whole: a website (index.html) or, when no page covers it,
+ * a JS/TS/React app (main.jsx, index.js, App.tsx ...).
+ */
 export function findRunRoots(nodes: WorkspaceNode[]): RunRoot[] {
   const roots: RunRoot[] = [];
-  const consider = (children: WorkspaceNode[], folderPath: string) => {
+  const skip = /^(node_modules|\.git|dist|build)$/;
+  const consider = (children: WorkspaceNode[], folderPath: string, underHtmlRoot: boolean) => {
     const pages = children.filter((c) => c.type === 'file' && /\.html?$/i.test(c.name));
-    const entry = pages.find((c) => /^index\.html?$/i.test(c.name)) || pages[0];
-    if (entry) roots.push({ label: folderPath || 'Project root', folderPath, entryPath: entry.path });
-    for (const c of children) {
-      if (c.type === 'folder' && c.children && !/^(node_modules|\.git|dist|build)$/.test(c.name)) {
-        consider(c.children, c.path);
+    const page = pages.find((c) => /^index\.html?$/i.test(c.name)) || pages[0];
+    let covered = underHtmlRoot;
+    if (page) {
+      roots.push({ label: folderPath || 'Project root', folderPath, entryPath: page.path, kind: 'html' });
+      covered = true;
+    } else if (!underHtmlRoot) {
+      const app = pickAppEntry(children);
+      if (app) {
+        roots.push({ label: folderPath || 'Project root', folderPath, entryPath: app.path, kind: 'app' });
       }
     }
+    for (const c of children) {
+      if (c.type === 'folder' && c.children && !skip.test(c.name)) consider(c.children, c.path, covered);
+    }
   };
-  consider(nodes, '');
+  consider(nodes, '', false);
   return roots;
 }
 
-export function buildSitePayload(entryPath: string, nodes: WorkspaceNode[]): RunPayload | null {
+/** Run a JS/TS/React entry file together with every local file it imports. */
+export function buildAppPayload(entryPath: string, nodes: WorkspaceNode[]): RunPayload | null {
   const node = findNodeByPath(nodes, entryPath);
   if (!node || node.type !== 'file') return null;
-  const inlined = inlineWorkspaceAssets(node.content ?? '', node.path, nodes);
+  const builder = new ModuleGraphBuilder(nodes, dirname(entryPath));
+  const entryId = builder.addFile(node.path);
+  const graph = builder.result();
+  const isReact = graph.files.some((f) => f.id === entryId && (f.mode === 'jsx' || f.mode === 'tsx'));
+  const srcDoc = `<!DOCTYPE html><html><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />${CONSOLE_BRIDGE}${buildRuntimeHead(
+    graph
+  )}</head><body><div id="root"></div>${buildEntryScript(entryId, isReact)}</body></html>`;
   return {
-    kind: 'html',
-    srcDoc: withBridge(inlined, true),
+    kind: isReact ? 'react' : 'javascript',
+    srcDoc,
     title: node.name,
     pagePath: node.path,
   };
 }
 
-function withBridge(html: string, withNav = false): string {
-  const bridge = withNav ? `${CONSOLE_BRIDGE}${NAV_BRIDGE}` : CONSOLE_BRIDGE;
+export function buildSitePayload(entryPath: string, nodes: WorkspaceNode[]): RunPayload | null {
+  const node = findNodeByPath(nodes, entryPath);
+  if (!node || node.type !== 'file') return null;
+  if (SCRIPT_FILE_RE.test(node.name)) return buildAppPayload(entryPath, nodes);
+  return { kind: 'html', srcDoc: htmlDocument(node.content ?? '', node.path, nodes), title: node.name, pagePath: node.path };
+}
+
+/** Inline classic assets, turn module scripts into a blob/import-map graph, add the bridges. */
+function htmlDocument(html: string, path: string, nodes: WorkspaceNode[]): string {
+  const modules = processHtmlModules(html, path, nodes);
+  const inlined = inlineWorkspaceAssets(modules.html, path, nodes);
+  return withBridge(inlined, true, modules.head);
+}
+
+function withBridge(html: string, withNav = false, extraHead = ''): string {
+  const bridge = (withNav ? `${CONSOLE_BRIDGE}${NAV_BRIDGE}` : CONSOLE_BRIDGE) + extraHead;
   if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, (m) => `${m}\n${bridge}`);
   if (/<html[^>]*>/i.test(html)) return html.replace(/<html[^>]*>/i, (m) => `${m}<head>${bridge}</head>`);
   return `${bridge}\n${html}`;
@@ -284,11 +336,12 @@ export function buildRunPayload(
   nodes: WorkspaceNode[]
 ): RunPayload | null {
   switch (languageId) {
-    case 'html': {
-      const inlined = inlineWorkspaceAssets(content, path, nodes);
-      return { kind: 'html', srcDoc: withBridge(inlined, true), title: filename, pagePath: path };
-    }
+    case 'html':
+      return { kind: 'html', srcDoc: htmlDocument(content, path, nodes), title: filename, pagePath: path };
+    case 'typescript':
+      return buildAppPayload(path, nodes);
     case 'javascript': {
+      if (hasLocalImports(content)) return buildAppPayload(path, nodes);
       const doc = `<!DOCTYPE html><html><head><meta charset="UTF-8" />${CONSOLE_BRIDGE}</head><body><script>
 try {
 ${escapeForScript(content)}
@@ -321,6 +374,7 @@ ${escapeForScript(content)}
       };
     case 'jsx':
     case 'tsx':
+      if (hasLocalImports(content)) return buildAppPayload(path, nodes);
       return { kind: 'react', srcDoc: buildReactDoc(content, languageId === 'tsx'), title: filename };
     case 'xml': {
       if (!/\.svg$/i.test(filename)) return null;

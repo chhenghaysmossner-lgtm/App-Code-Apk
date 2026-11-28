@@ -28,7 +28,7 @@ export function RunFolderPicker({ options, onPick, onClose }: RunFolderPickerPro
         <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 dark:border-slate-800">
           <div>
             <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Run · រើស Folder</h2>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">ជ្រើស Folder ដែលចង់រត់ (index.html)</p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">ជ្រើស Folder ដែលចង់រត់ (index.html / main.jsx / index.js)</p>
           </div>
           <button
             type="button"
