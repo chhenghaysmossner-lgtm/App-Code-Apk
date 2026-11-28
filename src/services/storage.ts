@@ -70,7 +70,7 @@ export function createStarterProject(): ProjectWorkspace {
       path: 'metadata.json',
       type: 'file',
       updatedAt: now,
-      content: `{\n  "name": "Yosuke 陽介",\n  "packageId": "com.yosuke.editor",\n  "version": "1.0.1",\n  "offlineReady": true\n}\n`,
+      content: `{\n  "name": "Yosuke 陽介",\n  "packageId": "com.yosuke.editor",\n  "version": "1.0.2",\n  "offlineReady": true\n}\n`,
     },
   ];
 

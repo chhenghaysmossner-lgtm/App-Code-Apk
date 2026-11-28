@@ -12,6 +12,18 @@ function isProbablyBinary(filename: string): boolean {
   return BINARY_EXTENSIONS.has(filename.slice(dot + 1).toLowerCase());
 }
 
+const MIME_BY_EXT: Record<string, string> = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+  ico: 'image/x-icon', bmp: 'image/bmp', woff: 'font/woff', woff2: 'font/woff2', ttf: 'font/ttf',
+  otf: 'font/otf', mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', mp4: 'video/mp4',
+};
+const MAX_DATA_URL_CHARS = 4_000_000;
+
+function mimeFor(filename: string): string | null {
+  const dot = filename.lastIndexOf('.');
+  return dot === -1 ? null : MIME_BY_EXT[filename.slice(dot + 1).toLowerCase()] || null;
+}
+
 function makeId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -76,9 +88,12 @@ export async function extractZipToWorkspace(
 
     const binary = isProbablyBinary(fileName);
     let content = '';
+    let dataUrl: string | undefined;
     if (binary) {
       const base64 = await entry.async('base64');
       content = `[Binary file · base64 length ${base64.length}]`;
+      const mime = mimeFor(fileName);
+      if (mime && base64.length <= MAX_DATA_URL_CHARS) dataUrl = `data:${mime};base64,${base64}`;
     } else {
       content = await entry.async('string');
     }
@@ -90,6 +105,7 @@ export async function extractZipToWorkspace(
       type: 'file',
       content,
       isBinary: binary,
+      dataUrl,
       updatedAt: Date.now(),
     });
     fileCount += 1;
@@ -128,7 +144,11 @@ export async function compressNodesToZip(
         appendNode(child, entryPath);
       }
     } else {
-      zip.file(entryPath, node.content ?? '');
+      if (node.dataUrl) {
+        zip.file(entryPath, node.dataUrl.slice(node.dataUrl.indexOf(',') + 1), { base64: true });
+      } else {
+        zip.file(entryPath, node.content ?? '');
+      }
     }
   };
 

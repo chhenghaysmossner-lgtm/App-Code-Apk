@@ -62,7 +62,15 @@ import {
   detectLanguageByFilename,
   getLanguageById,
 } from './utils/languages';
-import { RunPayload, buildRunPayload, describeUnsupported, isRunnableLanguage } from './utils/runner';
+import {
+  RunPayload,
+  buildRunPayload,
+  buildSitePayload,
+  describeUnsupported,
+  findRunRoots,
+  isRunnableLanguage,
+  resolvePagePath,
+} from './utils/runner';
 import {
   addNodeToFolder,
   deleteNodeFromTree,
@@ -83,6 +91,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { HelpModal } from './components/HelpModal';
 import { PromptModal } from './components/PromptModal';
 import { RunPreviewSheet } from './components/RunPreviewSheet';
+import { RunFolderPicker, RunOption } from './components/RunFolderPicker';
 
 type PromptState =
   | { kind: 'new-file'; parentPath: string | null }
@@ -117,6 +126,8 @@ export default function App() {
   const [promptState, setPromptState] = useState<PromptState>(null);
   const [runPayload, setRunPayload] = useState<RunPayload | null>(null);
   const [runId, setRunId] = useState(0);
+  const [runOptions, setRunOptions] = useState<RunOption[] | null>(null);
+  const [runHistoryLen, setRunHistoryLen] = useState(0);
 
   const [cursorPos, setCursorPos] = useState({ line: 1, col: 1 });
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -127,6 +138,8 @@ export default function App() {
   const zipInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const runPayloadOpenRef = useRef(false);
+  const runHistoryRef = useRef<string[]>([]);
+  const lastRunRef = useRef<{ kind: 'file' } | { kind: 'site' }>({ kind: 'file' });
   const autoSaveTimerRef = useRef<number | null>(null);
 
   const activeProject = useMemo(
@@ -258,12 +271,12 @@ export default function App() {
     if (!Capacitor.isNativePlatform()) return;
     let listenerHandle: { remove: () => Promise<void> } | null = null;
     CapApp.addListener('backButton', () => {
-      if (isPaletteOpen) setIsPaletteOpen(false);
+      if (runPayloadOpenRef.current) setRunPayload(null);
+      else if (isPaletteOpen) setIsPaletteOpen(false);
       else if (isSettingsOpen) setIsSettingsOpen(false);
       else if (isHelpOpen) setIsHelpOpen(false);
       else if (promptState) setPromptState(null);
       else if (isFindOpen) setIsFindOpen(false);
-      else if (runPayloadOpenRef.current) setRunPayload(null);
       else if (isTerminalOpen) setIsTerminalOpen(false);
       else if (isDrawerOpen && window.innerWidth < 768) setIsDrawerOpen(false);
       else if (showWelcome) setShowWelcome(false);
@@ -991,27 +1004,155 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeTab, handleSaveTab, showWelcome]);
 
-  const handleRun = useCallback(() => {
-    if (!activeTab) return;
-    if (!isRunnableLanguage(activeTab.languageId)) {
-      notify(describeUnsupported(activeTab.languageId));
-      return;
+  // Workspace tree with unsaved editor text overlaid, so Run always shows what is on screen.
+  const getRunNodes = useCallback((): WorkspaceNode[] => {
+    if (!activeTab) return [];
+    const base = projects.find((p) => p.id === activeTab.projectId)?.nodes || [];
+    const open = new Map<string, string>();
+    for (const t of tabs) {
+      if (t.projectId === activeTab.projectId) open.set(t.path, t.content);
     }
-    const nodes = projects.find((p) => p.id === activeTab.projectId)?.nodes || [];
+    const overlay = (list: WorkspaceNode[]): WorkspaceNode[] =>
+      list.map((n) => {
+        if (n.type === 'folder') return { ...n, children: n.children ? overlay(n.children) : n.children };
+        return open.has(n.path) && !n.isBinary ? { ...n, content: open.get(n.path) ?? n.content } : n;
+      });
+    return overlay(base);
+  }, [activeTab, projects, tabs]);
+
+  const showRunPayload = useCallback((payload: RunPayload | null, resetHistory: boolean) => {
+    if (!payload) return false;
+    if (resetHistory) {
+      runHistoryRef.current = [];
+      setRunHistoryLen(0);
+    }
+    setRunPayload(payload);
+    setRunId((n) => n + 1);
+    return true;
+  }, []);
+
+  const runCurrentFile = useCallback(() => {
+    if (!activeTab) return;
     const payload = buildRunPayload(
       activeTab.languageId,
       activeTab.name,
       activeTab.path,
       activeTab.content,
-      nodes
+      getRunNodes()
     );
     if (!payload) {
       notify(describeUnsupported(activeTab.languageId));
       return;
     }
-    setRunPayload(payload);
-    setRunId((n) => n + 1);
-  }, [activeTab, notify, projects]);
+    lastRunRef.current = { kind: 'file' };
+    showRunPayload(payload, true);
+  }, [activeTab, getRunNodes, notify, showRunPayload]);
+
+  const runSite = useCallback(
+    (entryPath: string) => {
+      const payload = buildSitePayload(entryPath, getRunNodes());
+      if (!payload) {
+        notify('រកមិនឃើញ index.html ទេ');
+        return;
+      }
+      lastRunRef.current = { kind: 'site' };
+      showRunPayload(payload, true);
+    },
+    [getRunNodes, notify, showRunPayload]
+  );
+
+  const handleRun = useCallback(() => {
+    if (!activeTab) return;
+    if (!isRunnableLanguage(activeTab.languageId, activeTab.name)) {
+      notify(describeUnsupported(activeTab.languageId));
+      return;
+    }
+    const isWeb = activeTab.languageId === 'html' || activeTab.languageId === 'css';
+    if (!isWeb) {
+      runCurrentFile();
+      return;
+    }
+    const roots = findRunRoots(getRunNodes());
+    if (roots.length >= 2) {
+      const options: RunOption[] = [];
+      if (activeTab.languageId === 'html') {
+        options.push({
+          id: 'file',
+          label: `ឯកសារនេះ · ${activeTab.name}`,
+          sub: activeTab.path,
+          kind: 'file',
+        });
+      }
+      for (const r of roots) {
+        options.push({ id: `site:${r.entryPath}`, label: r.label, sub: r.entryPath, kind: 'folder' });
+      }
+      setRunOptions(options);
+      return;
+    }
+    if (activeTab.languageId === 'html') {
+      runCurrentFile();
+    } else if (roots.length === 1) {
+      runSite(roots[0].entryPath);
+    } else {
+      notify('រកមិនឃើញ HTML សម្រាប់ CSS នេះទេ');
+    }
+  }, [activeTab, getRunNodes, notify, runCurrentFile, runSite]);
+
+  const handlePickRunOption = useCallback(
+    (option: RunOption) => {
+      setRunOptions(null);
+      if (option.id === 'file') runCurrentFile();
+      else runSite(option.id.slice('site:'.length));
+    },
+    [runCurrentFile, runSite]
+  );
+
+  const handleRerun = useCallback(() => {
+    const page = runPayload?.pagePath;
+    if (lastRunRef.current.kind === 'site' && page) {
+      const payload = buildSitePayload(page, getRunNodes());
+      if (payload) showRunPayload(payload, false);
+      return;
+    }
+    if (page && activeTab && page === activeTab.path) {
+      runCurrentFile();
+      return;
+    }
+    if (page) {
+      const payload = buildSitePayload(page, getRunNodes());
+      if (payload) showRunPayload(payload, false);
+      return;
+    }
+    runCurrentFile();
+  }, [activeTab, getRunNodes, runCurrentFile, runPayload, showRunPayload]);
+
+  // Tapping a link inside a running website opens that page in the same run screen.
+  const handleRunNavigate = useCallback(
+    (href: string) => {
+      const current = runPayload?.pagePath;
+      if (!current) return;
+      const nodes = getRunNodes();
+      const target = resolvePagePath(current, href, nodes);
+      if (!target) {
+        notify(`រកមិនឃើញទំព័រ: ${href}`);
+        return;
+      }
+      const payload = buildSitePayload(target, nodes);
+      if (!payload) return;
+      runHistoryRef.current.push(current);
+      setRunHistoryLen(runHistoryRef.current.length);
+      showRunPayload(payload, false);
+    },
+    [getRunNodes, notify, runPayload, showRunPayload]
+  );
+
+  const handleRunBack = useCallback(() => {
+    const prev = runHistoryRef.current.pop();
+    setRunHistoryLen(runHistoryRef.current.length);
+    if (!prev) return;
+    const payload = buildSitePayload(prev, getRunNodes());
+    if (payload) showRunPayload(payload, false);
+  }, [getRunNodes, showRunPayload]);
 
   const handleDeleteProject = useCallback(
     (projectId: string) => {
@@ -1683,13 +1824,6 @@ export default function App() {
             </div>
           )}
 
-          <RunPreviewSheet
-            payload={runPayload}
-            runId={runId}
-            onRerun={handleRun}
-            onClose={() => setRunPayload(null)}
-          />
-
           <TerminalSheet
             isOpen={isTerminalOpen}
             onClose={() => setIsTerminalOpen(false)}
@@ -1753,6 +1887,22 @@ export default function App() {
         onRequestStoragePermission={handleRequestStoragePermission}
       />
       <HelpModal isOpen={isHelpOpen} onClose={() => setIsHelpOpen(false)} />
+
+      <RunFolderPicker
+        options={runOptions}
+        onPick={handlePickRunOption}
+        onClose={() => setRunOptions(null)}
+      />
+
+      <RunPreviewSheet
+        payload={runPayload}
+        runId={runId}
+        canGoBack={runHistoryLen > 0}
+        onBack={handleRunBack}
+        onNavigate={handleRunNavigate}
+        onRerun={handleRerun}
+        onClose={() => setRunPayload(null)}
+      />
       <PromptModal
         isOpen={promptState !== null}
         title={

@@ -35,6 +35,8 @@ export interface WorkspaceNode {
   type: 'file' | 'folder';
   content?: string;
   isBinary?: boolean;
+  /** data: URL for small binary assets (images, fonts, audio) so Run can show them. */
+  dataUrl?: string;
   children?: WorkspaceNode[];
   updatedAt: number;
 }

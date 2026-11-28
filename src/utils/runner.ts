@@ -1,7 +1,7 @@
 import { WorkspaceNode } from '../types/editor';
 import { findNodeByPath } from './workspaceTree';
 
-export type RunKind = 'html' | 'javascript' | 'json' | 'markdown';
+export type RunKind = 'html' | 'javascript' | 'json' | 'markdown' | 'svg' | 'react';
 
 export interface RunPayload {
   kind: RunKind;
@@ -9,16 +9,25 @@ export interface RunPayload {
   srcDoc: string;
   /** Short label shown in the header, e.g. "index.html". */
   title: string;
+  /** Workspace path of the page being shown (website runs only). */
+  pagePath?: string;
 }
 
-export const RUNNABLE_LANGUAGE_IDS = ['html', 'javascript', 'json', 'markdown'];
+export interface RunRoot {
+  label: string;
+  folderPath: string;
+  entryPath: string;
+}
 
-export function isRunnableLanguage(languageId: string): boolean {
+export const RUNNABLE_LANGUAGE_IDS = ['html', 'css', 'javascript', 'jsx', 'tsx', 'json', 'markdown'];
+
+export function isRunnableLanguage(languageId: string, filename = ''): boolean {
+  if (languageId === 'xml') return /\.svg$/i.test(filename);
   return RUNNABLE_LANGUAGE_IDS.includes(languageId);
 }
 
 export function describeUnsupported(languageId: string): string {
-  return `Run មិនទាន់គាំទ្រ "${languageId}" ទេ។ គាំទ្រ: HTML, JavaScript, JSON, Markdown។`;
+  return `Run មិនទាន់គាំទ្រ "${languageId}" ទេ។ គាំទ្រ: HTML/Website, CSS, JavaScript, React (JSX/TSX), SVG, JSON, Markdown។`;
 }
 
 const BRIDGE_TOKEN = 'yosuke-run';
@@ -49,6 +58,29 @@ const CONSOLE_BRIDGE = `<script>
   });
 })();
 <\/script>`;
+
+/** Sent by website pages when the visitor taps a link to another workspace page. */
+const NAV_BRIDGE = `<script>
+(function () {
+  document.addEventListener('click', function (e) {
+    var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a) return;
+    var href = a.getAttribute('href') || '';
+    if (!href || href.charAt(0) === '#' || /^(https?:|mailto:|tel:|javascript:|\\/\\/)/i.test(href)) return;
+    e.preventDefault();
+    parent.postMessage({ token: '${BRIDGE_TOKEN}', nav: href }, '*');
+  }, true);
+})();
+<\/script>`;
+
+export function isNavMessage(data: unknown): data is { token: string; nav: string } {
+  return (
+    typeof data === 'object' &&
+    data !== null &&
+    (data as { token?: string }).token === BRIDGE_TOKEN &&
+    typeof (data as { nav?: unknown }).nav === 'string'
+  );
+}
 
 export function isBridgeMessage(data: unknown): data is { token: string; level: string; text: string } {
   return (
@@ -81,38 +113,104 @@ function escapeForScript(code: string): string {
   return code.replace(/<\/script/gi, '<\\/script');
 }
 
-/** Inline workspace CSS/JS referenced by the HTML so it works without a server. */
+function dataUrlFor(baseDir: string, href: string, nodes: WorkspaceNode[]): string | null {
+  const resolved = resolveRelative(baseDir, href);
+  if (resolved === null) return null;
+  const node = findNodeByPath(nodes, resolved);
+  return node && node.type === 'file' && node.dataUrl ? node.dataUrl : null;
+}
+
+/** Replace url(...) references to workspace images/fonts with data URLs. */
+function inlineCssUrls(css: string, baseDir: string, nodes: WorkspaceNode[]): string {
+  return css.replace(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi, (whole, q, href) => {
+    const data = dataUrlFor(baseDir, href.trim(), nodes);
+    return data ? `url("${data}")` : whole;
+  });
+}
+
+/** Inline workspace CSS/JS/images referenced by the HTML so it works without a server. */
 function inlineWorkspaceAssets(html: string, entryPath: string, nodes: WorkspaceNode[]): string {
   const baseDir = dirname(entryPath);
-  const readFile = (href: string): string | null => {
+  const readFile = (href: string): { text: string; dir: string } | null => {
     const resolved = resolveRelative(baseDir, href);
     if (resolved === null) return null;
     const node = findNodeByPath(nodes, resolved);
-    return node && node.type === 'file' ? node.content ?? '' : null;
+    return node && node.type === 'file' ? { text: node.content ?? '', dir: dirname(resolved) } : null;
   };
 
   let out = html.replace(/<link\b[^>]*>/gi, (tag) => {
     if (!/rel\s*=\s*["']?stylesheet/i.test(tag)) return tag;
     const m = tag.match(/href\s*=\s*["']([^"']+)["']/i);
     if (!m) return tag;
-    const css = readFile(m[1]);
-    return css === null ? tag : `<style>\n${css}\n</style>`;
+    const file = readFile(m[1]);
+    return file === null ? tag : `<style>\n${inlineCssUrls(file.text, file.dir, nodes)}\n</style>`;
   });
 
   out = out.replace(/<script\b([^>]*)\bsrc\s*=\s*["']([^"']+)["']([^>]*)>\s*<\/script>/gi, (tag, pre, src, post) => {
-    const js = readFile(src);
-    if (js === null) return tag;
+    const file = readFile(src);
+    if (file === null) return tag;
     const attrs = `${pre} ${post}`.replace(/\s+/g, ' ').trim();
-    return `<script${attrs ? ' ' + attrs : ''}>\n${escapeForScript(js)}\n</script>`;
+    return `<script${attrs ? ' ' + attrs : ''}>\n${escapeForScript(file.text)}\n</script>`;
+  });
+
+  // <style> blocks and style="" attributes
+  out = out.replace(/<style\b([^>]*)>([\s\S]*?)<\/style>/gi, (_m, attrs, css) => `<style${attrs}>${inlineCssUrls(css, baseDir, nodes)}</style>`);
+
+  // Images, audio, video, favicons that were imported as data URLs
+  out = out.replace(/\b(src|poster|href)\s*=\s*(["'])([^"']+)\2/gi, (whole, attr, q, value) => {
+    const data = dataUrlFor(baseDir, value, nodes);
+    return data ? `${attr}=${q}${data}${q}` : whole;
   });
 
   return out;
 }
 
-function withBridge(html: string): string {
-  if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, (m) => `${m}\n${CONSOLE_BRIDGE}`);
-  if (/<html[^>]*>/i.test(html)) return html.replace(/<html[^>]*>/i, (m) => `${m}<head>${CONSOLE_BRIDGE}</head>`);
-  return `${CONSOLE_BRIDGE}\n${html}`;
+/** Resolve a link clicked inside a website run to a workspace HTML page. */
+export function resolvePagePath(currentPage: string, href: string, nodes: WorkspaceNode[]): string | null {
+  const resolved = resolveRelative(dirname(currentPage), href);
+  if (resolved === null) return null;
+  const candidates = [resolved, `${resolved}.html`, `${resolved ? resolved + '/' : ''}index.html`];
+  for (const c of candidates) {
+    const node = findNodeByPath(nodes, c);
+    if (node && node.type === 'file' && /\.html?$/i.test(node.name)) return node.path;
+  }
+  return null;
+}
+
+/** Every folder that holds a web page (index.html preferred) and can be run as a site. */
+export function findRunRoots(nodes: WorkspaceNode[]): RunRoot[] {
+  const roots: RunRoot[] = [];
+  const consider = (children: WorkspaceNode[], folderPath: string) => {
+    const pages = children.filter((c) => c.type === 'file' && /\.html?$/i.test(c.name));
+    const entry = pages.find((c) => /^index\.html?$/i.test(c.name)) || pages[0];
+    if (entry) roots.push({ label: folderPath || 'Project root', folderPath, entryPath: entry.path });
+    for (const c of children) {
+      if (c.type === 'folder' && c.children && !/^(node_modules|\.git|dist|build)$/.test(c.name)) {
+        consider(c.children, c.path);
+      }
+    }
+  };
+  consider(nodes, '');
+  return roots;
+}
+
+export function buildSitePayload(entryPath: string, nodes: WorkspaceNode[]): RunPayload | null {
+  const node = findNodeByPath(nodes, entryPath);
+  if (!node || node.type !== 'file') return null;
+  const inlined = inlineWorkspaceAssets(node.content ?? '', node.path, nodes);
+  return {
+    kind: 'html',
+    srcDoc: withBridge(inlined, true),
+    title: node.name,
+    pagePath: node.path,
+  };
+}
+
+function withBridge(html: string, withNav = false): string {
+  const bridge = withNav ? `${CONSOLE_BRIDGE}${NAV_BRIDGE}` : CONSOLE_BRIDGE;
+  if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, (m) => `${m}\n${bridge}`);
+  if (/<html[^>]*>/i.test(html)) return html.replace(/<html[^>]*>/i, (m) => `${m}<head>${bridge}</head>`);
+  return `${bridge}\n${html}`;
 }
 
 function escapeHtml(s: string): string {
@@ -188,7 +286,7 @@ export function buildRunPayload(
   switch (languageId) {
     case 'html': {
       const inlined = inlineWorkspaceAssets(content, path, nodes);
-      return { kind: 'html', srcDoc: withBridge(inlined), title: filename };
+      return { kind: 'html', srcDoc: withBridge(inlined, true), title: filename, pagePath: path };
     }
     case 'javascript': {
       const doc = `<!DOCTYPE html><html><head><meta charset="UTF-8" />${CONSOLE_BRIDGE}</head><body><script>
@@ -221,7 +319,60 @@ ${escapeForScript(content)}
         srcDoc: `<!DOCTYPE html><html><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />${BASE_STYLE}</head><body>${renderMarkdown(content)}</body></html>`,
         title: filename,
       };
+    case 'jsx':
+    case 'tsx':
+      return { kind: 'react', srcDoc: buildReactDoc(content, languageId === 'tsx'), title: filename };
+    case 'xml': {
+      if (!/\.svg$/i.test(filename)) return null;
+      const svg = inlineCssUrls(content, dirname(path), nodes);
+      return {
+        kind: 'svg',
+        srcDoc: `<!DOCTYPE html><html><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><style>html,body{margin:0;min-height:100%;background:#fff}body{display:flex;align-items:center;justify-content:center;min-height:100vh}svg{max-width:100%;height:auto}</style></head><body>${svg}</body></html>`,
+        title: filename,
+      };
+    }
     default:
       return null;
   }
+}
+
+function jsonForScript(value: string): string {
+  return JSON.stringify(value).replace(/<\//g, '<\\/').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+}
+
+/** React/JSX/TSX preview. Loads React and Babel from a CDN, so it needs internet. */
+function buildReactDoc(code: string, isTs: boolean): string {
+  return `<!DOCTYPE html><html><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />${CONSOLE_BRIDGE}
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"><\/script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"><\/script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"><\/script>
+</head><body><div id="root"></div><script>
+(function () {
+  function fail(err) {
+    console.error(err);
+    document.getElementById('root').innerHTML = '<pre style="color:#e11d48;white-space:pre-wrap;padding:12px;font-size:12px"></pre>';
+    document.querySelector('#root pre').textContent = String((err && (err.stack || err.message)) || err);
+  }
+  try {
+    if (!window.React || !window.ReactDOM || !window.Babel) {
+      throw new Error('React/Babel could not load. This preview needs an internet connection.');
+    }
+    var src = ${jsonForScript(code)};
+    src = src.replace(/^\\s*import[\\s\\S]*?from\\s*['"][^'"]+['"];?[ \\t]*$/gm, '').replace(/^\\s*import\\s*['"][^'"]+['"];?[ \\t]*$/gm, '');
+    var defName = null;
+    src = src.replace(/export\\s+default\\s+(function|class)\\s+(\\w+)/, function (m, kind, name) { defName = name; return kind + ' ' + name; });
+    if (!defName) src = src.replace(/export\\s+default\\s+(\\w+)\\s*;?/, function (m, name) { defName = name; return ''; });
+    if (!defName) { src = src.replace(/export\\s+default\\s+/, 'var __DefaultExport = '); defName = '__DefaultExport'; }
+    src = src.replace(/\\bexport\\s+(?=(const|let|var|function|class|interface|type|enum)\\b)/g, '');
+    var out = Babel.transform(src, {
+      presets: [${isTs ? "['typescript', { isTSX: true, allExtensions: true }], " : ''}'react'],
+      filename: 'app.${isTs ? 'tsx' : 'jsx'}'
+    }).code;
+    var hooks = 'const { useState, useEffect, useRef, useMemo, useCallback, useReducer, useContext, useLayoutEffect, createContext, Fragment } = React;';
+    var App = new Function('React', 'ReactDOM', hooks + '\\n' + out + '\\n;return typeof ' + defName + ' !== "undefined" ? ' + defName + ' : null;')(window.React, window.ReactDOM);
+    if (!App) throw new Error('No default export found. Add: export default function App() { ... }');
+    ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(App));
+  } catch (err) { fail(err); }
+})();
+<\/script></body></html>`;
 }

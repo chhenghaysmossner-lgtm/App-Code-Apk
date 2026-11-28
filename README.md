@@ -1,20 +1,16 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# Yosuke 陽介 — Mobile code editor (v1.0.2)
 
-# Run and deploy your AI Studio app
+Android code editor built with React + CodeMirror 6 + Capacitor.
 
-This contains everything you need to run your app locally.
+## v1.0.1
+- **Run** button: full-screen result page (Result / Console), × returns to the editor.
+- Website runs: pick the folder to run (index.html), links between pages, CSS/JS/images from the project.
+- Also runs JavaScript, React (JSX/TSX, needs internet), SVG, JSON, Markdown.
+- **Auto** language option (by file name, then by code).
+- Delete project from the Explorer.
 
-View your app in AI Studio: https://ai.studio/apps/182d24ca-6ba4-4c01-8a84-34b3f6cfa8fc
-
-## Run Locally
-
-**Prerequisites:**  Node.js
-
-
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+## Run locally
+```
+npm install
+npm run dev
+```

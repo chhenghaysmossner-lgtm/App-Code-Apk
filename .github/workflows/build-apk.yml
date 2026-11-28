@@ -28,7 +28,7 @@ jobs:
           java-version: '21'
 
       - name: Install Dependencies
-        run: npm install --legacy-peer-deps
+        run: npm install
 
       - name: Build Web Bundle
         run: npm run build
